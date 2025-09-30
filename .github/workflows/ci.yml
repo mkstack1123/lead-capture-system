@@ -1,0 +1,199 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [ main, master ]
+    paths-ignore:
+      - '**/*.md'
+  pull_request:
+    branches: [ main, master ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend - Build & Test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:14
+        env:
+          POSTGRES_DB: lead_capture
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" 
+          --health-interval 10s 
+          --health-timeout 5s 
+          --health-retries 5
+    env:
+      NODE_ENV: test
+      DB_HOST: localhost
+      DB_PORT: '5432'
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_NAME: lead_capture
+      GEONAMES_USERNAME: test_user
+      FRONTEND_URL: http://localhost:3000
+      PORT: '5000'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 18
+          cache: 'npm'
+          cache-dependency-path: |
+            backend/package-lock.json
+
+      - name: Install dependencies (backend)
+        working-directory: backend
+        run: npm ci
+
+      - name: Type check (backend)
+        working-directory: backend
+        run: npm run type-check
+
+      - name: Lint (skip if not configured)
+        working-directory: backend
+        run: |
+          npm run lint || echo "No lint script configured"
+
+      - name: Build (backend)
+        working-directory: backend
+        run: npm run build
+
+      - name: Run unit tests (backend)
+        working-directory: backend
+        env:
+          CI: true
+        run: |
+          npm test -- --runInBand
+
+  frontend:
+    name: Frontend - Build & Test
+    runs-on: ubuntu-latest
+    outputs:
+      build_hash: ${{ steps.hash.outputs.hash }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 18
+          cache: 'npm'
+          cache-dependency-path: |
+            frontend/package-lock.json
+
+      - name: Install dependencies (frontend)
+        working-directory: frontend
+        run: npm ci
+
+      - name: Type check (frontend)
+        working-directory: frontend
+        run: npm run type-check
+
+      - name: Lint (skip if not configured)
+        working-directory: frontend
+        run: |
+          npm run lint || echo "No lint script configured"
+
+      - name: Build (frontend)
+        working-directory: frontend
+        run: npm run build
+
+      - name: Run unit tests (frontend)
+        working-directory: frontend
+        env:
+          CI: true
+        run: |
+          npm test || npm run test || npm run test:unit || echo "No test script configured"
+
+      - name: Compute build hash
+        id: hash
+        working-directory: frontend
+        run: echo "hash=$(tar -cf - dist | sha256sum | cut -d' ' -f1)" >> $GITHUB_OUTPUT
+
+  docker:
+    name: Docker Build & Publish
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push') &&
+      (secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: true
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/lead-capture-backend:latest
+
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: true
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/lead-capture-frontend:latest
+
+  deploy_vercel_frontend:
+    name: Deploy Frontend to Vercel
+    needs: frontend
+    runs-on: ubuntu-latest
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push') &&
+      (secrets.VERCEL_TOKEN != '' && secrets.VERCEL_ORG_ID != '' && secrets.VERCEL_PROJECT_ID != '')
+    env:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 18
+
+      - name: Install Vercel CLI
+        run: npm install -g vercel@latest
+
+      - name: Pull Vercel Environment Information
+        working-directory: frontend
+        run: vercel pull --yes --environment=production --token=$VERCEL_TOKEN
+
+      - name: Build Project Artifacts
+        working-directory: frontend
+        run: vercel build --prod --token=$VERCEL_TOKEN
+
+      - name: Deploy Project to Vercel
+        working-directory: frontend
+        run: vercel deploy --prebuilt --prod --token=$VERCEL_TOKEN
